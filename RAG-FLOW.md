@@ -1,6 +1,6 @@
 # How your RAG project actually runs
 
-This is a two-app system. The browser talks to a Next.js UI. The UI talks to an Express API. The API stores accounts and chat history in MongoDB, stores searchable text chunks in ChromaDB, and calls Google Gemini (through the OpenAI SDK) to turn text into vectors and to write answers.
+This is a two-app system. The browser talks to a Next.js UI. The UI talks to an Express API. The API stores accounts and chat history in MongoDB, stores searchable text chunks in ChromaDB, and calls Google Gemini (through the OpenAI SDK) to turn text into vectors and to write answers. 
 
 There is no per-user knowledge base. Every logged-in user trains and searches the same Chroma collection, `rag_chatbot`.
 
