@@ -1,6 +1,6 @@
 const axios = require("axios");
 const cheerio = require("cheerio");
-const { cleanHTMLContent } = require("../utils/textProcessor"); 
+const { cleanHTMLContent } = require("../utils/textProcessor");
 
 /**
  * Web Crawler Service
