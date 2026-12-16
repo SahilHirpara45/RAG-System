@@ -1,5 +1,5 @@
 const OpenAI = require("openai");
-const config = require("../config"); 
+const config = require("../config");
 
 /**
  * Embedding Service — Text Embeddings (via OpenAI SDK)
