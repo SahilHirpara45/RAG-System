@@ -3,7 +3,7 @@ const OpenAI = require("openai");
 const config = require("../config");
 const vectorStore = require("./vectorStore.service");
 const embeddingService = require("./embedding.service");
-const crawlerService = require("./crawler.service");
+const crawlerService = require("./crawler.service"); 
 const {
   extractTextFromFile,
   chunkText,
