@@ -1,7 +1,7 @@
 /**
  * Global Error Handler Middleware
  * Catches all unhandled errors and returns a consistent JSON response.
- */
+ */ 
 const errorHandler = (err, req, res, _next) => {
   console.error("❌ Error:", err.message);
 
