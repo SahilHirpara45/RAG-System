@@ -1,5 +1,5 @@
 const { ChromaClient } = require("chromadb");
-const config = require("../config");
+const config = require("../config"); 
 
 /**
  * Vector Store Service — ChromaDB Integration
