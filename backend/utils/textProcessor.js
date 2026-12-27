@@ -1,5 +1,5 @@
 const pdfParse = require("pdf-parse");
-const mammoth = require("mammoth");
+const mammoth = require("mammoth"); 
 
 /**
  * Text Processor Utility
