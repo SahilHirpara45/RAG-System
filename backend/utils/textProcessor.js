@@ -1,178 +1,343 @@
+const crypto = require("crypto");
 const pdfParse = require("pdf-parse");
-const mammoth = require("mammoth"); 
+const mammoth = require("mammoth");
 
 /**
  * Text Processor Utility
  *
- * Handles text extraction from different file types and intelligent
- * chunking with overlap to prevent context loss at boundaries.
+ * Handles text extraction from multiple file formats (PDF, DOCX, TXT, MD, CSV, JSON),
+ * structure-preserving normalization, SHA-256 deduplication hashing, and
+ * heading/paragraph-aware recursive chunking with word-boundary overlap.
  */
+
+const SUPPORTED_MIME_TYPES = {
+  "application/pdf": "pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "text/plain": "txt",
+  "text/markdown": "md",
+  "text/x-markdown": "md",
+  "text/csv": "csv",
+  "application/json": "json",
+};
+
+function getFileType(mimeType, fileName = "") {
+  if (SUPPORTED_MIME_TYPES[mimeType]) return SUPPORTED_MIME_TYPES[mimeType];
+  const ext = (fileName.split(".").pop() || "").toLowerCase();
+  if (["pdf", "docx", "txt", "md", "csv", "json"].includes(ext)) return ext;
+  return null;
+}
 
 /**
- * Extract text from uploaded file buffer
- *
- * @param {Object} file - Express file upload object
- * @returns {Promise<string>} - Extracted text
+ * Compute deterministic SHA-256 hash for content deduplication.
  */
-async function extractTextFromFile(file) {
-  const mimeType = file.mimetype;
+function computeContentHash(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input || ""), "utf-8");
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
 
-  if (mimeType === "text/plain") {
-    return file.data.toString("utf-8");
+/**
+ * Extract structured text pages/sections from an uploaded file buffer.
+ * Returns { fullText, pages: [{ pageNumber, text }] }
+ */
+async function extractStructuredTextFromFile(file) {
+  const type = getFileType(file.mimetype, file.name);
+
+  if (type === "txt" || type === "md" || type === "csv") {
+    const text = file.data.toString("utf-8");
+    return { fullText: text, pages: [{ pageNumber: 1, text }] };
   }
 
-  if (mimeType === "application/pdf") {
-    const pdfData = await pdfParse(file.data);
-    return pdfData.text;
+  if (type === "json") {
+    const raw = file.data.toString("utf-8");
+    let text = raw;
+    try {
+      const parsed = JSON.parse(raw);
+      text = JSON.stringify(parsed, null, 2);
+    } catch {
+      // Keep raw string if invalid JSON
+    }
+    return { fullText: text, pages: [{ pageNumber: 1, text }] };
   }
 
-  if (
-    mimeType ===
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-  ) {
+  if (type === "pdf") {
+    const pages = [];
+    let currentPage = 0;
+
+    const pdfData = await pdfParse(file.data, {
+      pagerender: async (pageData) => {
+        currentPage += 1;
+        const textContent = await pageData.getTextContent();
+        let lastY;
+        let pageText = "";
+        for (const item of textContent.items) {
+          if (lastY === undefined || Math.abs(lastY - item.transform[5]) < 2) {
+            pageText += item.str;
+          } else {
+            pageText += (Math.abs(lastY - item.transform[5]) > 14 ? "\n\n" : "\n") + item.str;
+          }
+          lastY = item.transform[5];
+        }
+        pages.push({ pageNumber: currentPage, text: pageText });
+        return pageText;
+      },
+    });
+
+    if (pages.length === 0 && pdfData.text) {
+      return {
+        fullText: pdfData.text,
+        pages: [{ pageNumber: 1, text: pdfData.text }],
+      };
+    }
+
+    return {
+      fullText: pages.map((p) => p.text).join("\n\n"),
+      pages,
+    };
+  }
+
+  if (type === "docx") {
     const result = await mammoth.extractRawText({ buffer: file.data });
-    return result.value;
+    return {
+      fullText: result.value,
+      pages: [{ pageNumber: 1, text: result.value }],
+    };
   }
 
   throw new Error(
-    `Unsupported file type: ${mimeType}. Supported: PDF, DOCX, TXT`
+    `Unsupported file type: ${file.mimetype}. Supported: PDF, DOCX, TXT, MD, CSV, JSON`
   );
 }
 
 /**
- * Clean extracted text — remove extra whitespace, control characters, etc.
- *
- * @param {string} text - Raw text
- * @returns {string} - Cleaned text
+ * Backwards-compatible text extractor.
+ */
+async function extractTextFromFile(file) {
+  const { fullText } = await extractStructuredTextFromFile(file);
+  return fullText;
+}
+
+/**
+ * Normalize text while PRESERVING paragraph breaks (\n\n) and line structure.
+ * (Previously, collapsing all whitespace with \s+ destroyed paragraph splitting.)
  */
 function cleanText(text) {
   if (!text) return "";
 
-  return (
-    text
-      // Remove HTML tags if any
-      .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
-      .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
-      .replace(/<[^>]+>/g, " ")
-      // Remove extra whitespace
-      .replace(/\s+/g, " ")
-      // Remove control characters
-      .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
-      .trim()
-  );
+  return String(text)
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    // Strip HTML script/style/tags if present
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    // Remove control characters (keep \n and \t)
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, "")
+    // Collapse horizontal whitespace only (spaces/tabs)
+    .replace(/[ \t]+/g, " ")
+    // Trim spaces around newlines
+    .replace(/[ \t]*\n[ \t]*/g, "\n")
+    // Collapse 3+ newlines into paragraph separator \n\n
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /**
- * Clean HTML content from web crawling — removes scripts, styles,
- * navigation, footer, and other non-content elements.
- *
- * @param {string} html - Raw HTML
- * @param {Object} cheerio - Cheerio instance
- * @returns {string} - Extracted visible text
+ * Extract clean, paragraph-preserving visible text + page title from HTML.
  */
 function cleanHTMLContent(html, cheerio) {
   const $ = cheerio.load(html);
+  const title = $("title").first().text().trim() || $("h1").first().text().trim() || "";
 
-  // Remove non-content elements
   $(
-    "script, style, nav, footer, header, aside, iframe, noscript, " +
+    "script, style, nav, footer, header, aside, iframe, noscript, svg, " +
       "form, button, [role='navigation'], [role='banner'], " +
       "[role='complementary'], .sidebar, .nav, .footer, .header, " +
       ".cookie-banner, .advertisement, .ad"
   ).remove();
 
-  // Extract text from main content areas (prefer article/main)
-  let text = "";
+  // Add newlines around block elements so paragraph structure survives .text()
+  $("p, h1, h2, h3, h4, h5, h6, li, tr, br, div, section, article").each((_, el) => {
+    $(el).append("\n\n");
+  });
+
   const mainContent = $("article, main, [role='main']");
+  const rawText = mainContent.length > 0 ? mainContent.text() : $("body").text();
 
-  if (mainContent.length > 0) {
-    text = mainContent.text();
-  } else {
-    text = $("body").text();
-  }
-
-  return cleanText(text);
+  return {
+    title: cleanText(title).replace(/\n+/g, " "),
+    text: cleanText(rawText),
+  };
 }
 
 /**
- * Split text into chunks with overlap (Recursive Text Splitter)
- *
- * This is significantly better than the original simple split because:
- * 1. Uses sentence boundaries (not arbitrary character positions)
- * 2. Adds overlap between chunks to prevent context loss
- * 3. Preserves paragraph structure where possible
- *
- * @param {string} text - Text to chunk
- * @param {number} maxTokens - Maximum tokens per chunk (~4 chars = 1 token)
- * @param {number} overlapTokens - Overlap tokens between chunks
- * @returns {string[]} - Array of text chunks
+ * Detect if a paragraph looks like a Markdown or plain-text section heading.
  */
-function chunkText(text, maxTokens = 500, overlapTokens = 50) {
-  if (!text || text.trim().length === 0) return [];
+function detectHeading(paragraph) {
+  const trimmed = paragraph.trim();
+  if (!trimmed || trimmed.length > 100) return null;
 
-  // Approximate token count (1 token ≈ 4 characters for English)
-  const charsPerToken = 4;
-  const maxChars = maxTokens * charsPerToken;
-  const overlapChars = overlapTokens * charsPerToken;
+  // Markdown heading (#, ##, ###)
+  const mdMatch = trimmed.match(/^#{1,6}\s+(.+)$/);
+  if (mdMatch) return mdMatch[1].trim();
 
-  // First try to split by paragraphs
-  const paragraphs = text.split(/\n\s*\n/).filter((p) => p.trim().length > 0);
-
-  // Then split paragraphs into sentences
-  const sentences = [];
-  for (const para of paragraphs) {
-    const paraSentences = para
-      .split(/(?<=[.!?])\s+/)
-      .filter((s) => s.trim().length > 0);
-    sentences.push(...paraSentences);
+  // Numbered short heading (e.g., "1.2 Refund Policy")
+  if (/^\d+(\.\d+)*\.?\s+[A-Z][\w\s&\-/]{2,60}$/.test(trimmed)) {
+    return trimmed;
   }
 
-  if (sentences.length === 0) return [text.trim()];
+  // Short uppercase or colon-ended heading without sentence punctuation
+  if (trimmed.length <= 65 && !/[.!?]$/.test(trimmed) && /^[A-Z0-9\s:&\-/()]+$/.test(trimmed)) {
+    return trimmed;
+  }
 
-  const chunks = [];
-  let currentChunk = "";
-  let previousOverlap = "";
+  return null;
+}
 
-  for (const sentence of sentences) {
-    const trimmedSentence = sentence.trim();
+/**
+ * Build word-boundary overlap from the tail of a chunk (never cuts words in half).
+ */
+function buildWordBoundaryOverlap(text, overlapChars) {
+  if (!text || overlapChars <= 0) return "";
+  if (text.length <= overlapChars) return text.trim();
 
-    // If adding this sentence would exceed the max, save current chunk
-    if (
-      currentChunk.length > 0 &&
-      currentChunk.length + trimmedSentence.length + 1 > maxChars
-    ) {
-      chunks.push(currentChunk.trim());
+  const words = text.split(/\s+/);
+  const selected = [];
+  let len = 0;
 
-      // Create overlap from the end of the current chunk
-      previousOverlap = currentChunk.slice(-overlapChars).trim();
-      currentChunk = previousOverlap + " " + trimmedSentence;
+  for (let i = words.length - 1; i >= 0; i--) {
+    const w = words[i];
+    if (len + w.length + 1 > overlapChars && selected.length > 0) break;
+    selected.unshift(w);
+    len += w.length + 1;
+  }
+
+  return selected.join(" ").trim();
+}
+
+/**
+ * Split a single oversized unit by words so no chunk blows past maxChars.
+ */
+function splitByWords(text, maxChars, overlapChars) {
+  const words = text.split(/\s+/).filter(Boolean);
+  const parts = [];
+  let current = "";
+
+  for (const word of words) {
+    if (current && current.length + word.length + 1 > maxChars) {
+      parts.push(current.trim());
+      const overlap = buildWordBoundaryOverlap(current, overlapChars);
+      current = overlap ? `${overlap} ${word}` : word;
     } else {
-      currentChunk += (currentChunk ? " " : "") + trimmedSentence;
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+/**
+ * Recursive structure-aware chunker.
+ * Splits by paragraphs -> sentences -> words, tracks active section headings,
+ * and uses word-boundary overlap to preserve context without corrupting tokens.
+ *
+ * Returns array of string chunks (backwards compatible) OR structured objects
+ * when `withMetadata: true`.
+ */
+function chunkText(text, maxTokens = 500, overlapTokens = 60, options = {}) {
+  const { withMetadata = false, docTitle = null } = options;
+  const cleaned = cleanText(text);
+  if (!cleaned) return [];
+
+  const charsPerToken = 4;
+  const maxChars = Math.max(200, maxTokens * charsPerToken);
+  const overlapChars = Math.min(Math.floor(maxChars * 0.35), Math.max(0, overlapTokens * charsPerToken));
+
+  const paragraphs = cleaned.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean);
+  if (paragraphs.length === 0) return [];
+
+  // Flatten paragraphs into units tagged with active section heading
+  const units = [];
+  let activeSection = null;
+
+  for (const para of paragraphs) {
+    const heading = detectHeading(para);
+    if (heading) {
+      activeSection = heading;
+    }
+
+    if (para.length <= maxChars) {
+      units.push({ text: para, section: activeSection, isParagraphBreak: true });
+      continue;
+    }
+
+    // Split oversized paragraph into sentences
+    const sentences = para.split(/(?<=[.!?])\s+/).map((s) => s.trim()).filter(Boolean);
+    for (const sentence of sentences) {
+      if (sentence.length <= maxChars) {
+        units.push({ text: sentence, section: activeSection, isParagraphBreak: false });
+      } else {
+        const wordParts = splitByWords(sentence, maxChars, overlapChars);
+        for (const wp of wordParts) {
+          units.push({ text: wp, section: activeSection, isParagraphBreak: false });
+        }
+      }
     }
   }
 
-  // Don't forget the last chunk
-  if (currentChunk.trim().length > 0) {
-    chunks.push(currentChunk.trim());
+  const rawChunks = [];
+  let current = "";
+  let currentSection = null;
+
+  for (const unit of units) {
+    const separator = unit.isParagraphBreak ? "\n\n" : " ";
+    if (current && current.length + unit.text.length + separator.length > maxChars) {
+      rawChunks.push({ text: current.trim(), section: currentSection });
+      const overlap = buildWordBoundaryOverlap(current, overlapChars);
+      current = overlap ? `${overlap} ${unit.text}` : unit.text;
+      currentSection = unit.section || currentSection;
+    } else {
+      current = current ? `${current}${separator}${unit.text}` : unit.text;
+      if (!currentSection && unit.section) currentSection = unit.section;
+    }
   }
 
-  // Filter out very small chunks (less than 20 chars)
-  return chunks.filter((chunk) => chunk.length >= 20);
+  if (current.trim()) {
+    rawChunks.push({ text: current.trim(), section: currentSection });
+  }
+
+  const validChunks = rawChunks.filter((c) => c.text.length >= 20);
+
+  if (withMetadata) {
+    return validChunks.map((c) => {
+      // Optionally prepend contextual header for better retrieval embedding
+      const headerParts = [];
+      if (docTitle) headerParts.push(`Document: ${docTitle}`);
+      if (c.section && c.section !== docTitle) headerParts.push(`Section: ${c.section}`);
+      const contextualText = headerParts.length > 0 ? `[${headerParts.join(" | ")}]\n${c.text}` : c.text;
+      return {
+        text: contextualText,
+        rawText: c.text,
+        section: c.section || null,
+      };
+    });
+  }
+
+  return validChunks.map((c) => c.text);
 }
 
 /**
  * Format a Q&A pair for embedding
- *
- * @param {string} question
- * @param {string} answer
- * @returns {string}
  */
 function formatQAPair(question, answer) {
   return `Question: ${question.trim()}\nAnswer: ${answer.trim()}`;
 }
 
 module.exports = {
+  SUPPORTED_MIME_TYPES,
+  getFileType,
+  computeContentHash,
   extractTextFromFile,
+  extractStructuredTextFromFile,
   cleanText,
   cleanHTMLContent,
   chunkText,
