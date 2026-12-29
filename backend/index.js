@@ -23,7 +23,7 @@ app.use(
   fileUpload({
     limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
     abortOnLimit: true,
-  })
+  }),
 );
 
 // API Routes (supports both /api/* and direct /* endpoints)
@@ -35,9 +35,10 @@ app.use(notFound);
 app.use(errorHandler);
 
 // ============================================
-// Socket.IO
+// Socket.IO (exposed on app so controllers can emit training progress)
 // ============================================
 const io = setupSocket(server);
+app.set("io", io);
 
 // ============================================
 // Start Server
@@ -50,18 +51,18 @@ async function start() {
   const chromaConnected = await vectorStore.initialize();
   if (!chromaConnected) {
     console.warn(
-      "⚠  ChromaDB not available — training/querying will not work."
+      "⚠  ChromaDB not available — training/querying will not work.",
     );
-    console.warn(
-      "   Start ChromaDB: docker-compose up -d"
-    );
+    console.warn("   Start ChromaDB: docker-compose up -d");
   }
 
   // Start listening
   server.listen(config.port, () => {
     console.log(`\n🤖 RAG Chatbot API running on port ${config.port}`);
     console.log(`   Environment: ${config.nodeEnv}`);
-    console.log(`   Health check: http://localhost:${config.port}/api/health\n`);
+    console.log(
+      `   Health check: http://localhost:${config.port}/api/health\n`,
+    );
   });
 }
 
